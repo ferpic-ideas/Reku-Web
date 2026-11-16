@@ -218,6 +218,10 @@ test("admin route policy fails closed for missing and unknown routes", () => {
     requiredPermissionForRequest("GET", "/api/admin/congress-registrations"),
     "contacts.read",
   );
+  assert.equal(requiredPermissionForRequest("GET", "/api/admin/contacts.csv"), "contacts.read");
+  assert.doesNotThrow(() => requireAdminApiPermission({ role: 'admin' }, 'GET', '/api/admin/contacts.csv'));
+  assert.doesNotThrow(() => requireAdminApiPermission({ role: 'user', permissions: ['contacts.read'] }, 'GET', '/api/admin/contacts.csv'));
+  assert.throws(() => requireAdminApiPermission({ role: 'user' }, 'GET', '/api/admin/contacts.csv'), /PERMISSION_DENIED/);
   assert.equal(
     requiredPermissionForRequest("GET", "/api/admin/congress-registrations.csv"),
     "contacts.read",

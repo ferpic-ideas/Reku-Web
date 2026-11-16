@@ -1408,4 +1408,33 @@ test("agreement API completes its full HTTP lifecycle against PostgreSQL", async
   await t.test('configurable notice is enforced across public bookings, partner holds and rescheduling', async () => {
     await testBookingNotice({ pool, baseUrl, apiRequest });
   });
+  await t.test('website contacts CSV requires authentication and exports every contact safely', async () => {
+    assert.equal((await fetch(`${baseUrl}/api/admin/contacts.csv`)).status, 401);
+    const login = await fetch(`${baseUrl}/api/admin/auth/login`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', Origin: baseUrl },
+      body: JSON.stringify({ email: 'order-admin@example.test', password: 'Local-medical-order-test-2026!' }),
+    });
+    assert.equal(login.status, 200);
+    await pool.query(`INSERT INTO contacts (nombre,apellido,email,telefono,organizacion,rol,pacientes)
+      SELECT 'Contacto CSV ' || n, 'Prueba', 'csv-' || n || '@example.test', '+541155550000', 'Clínica', 'Profesional', '0'
+      FROM generate_series(1,501) n`);
+    await pool.query(`INSERT INTO contacts (nombre,apellido,email,telefono,organizacion,rol,pacientes)
+      VALUES ($1,'Pérez','csv-special@example.test','1155550000','=2+2','Profesional','0')`, ['Ana "CSV",']);
+    const response = await fetch(`${baseUrl}/api/admin/contacts.csv`, {
+      headers: { Cookie: login.headers.get('set-cookie').split(';')[0] },
+    });
+    assert.equal(response.status, 200);
+    assert.match(response.headers.get('content-type'), /text\/csv; charset=utf-8/);
+    assert.equal(response.headers.get('content-disposition'), 'attachment; filename="reku-contactos-sitio-web.csv"');
+    assert.match(response.headers.get('cache-control'), /no-store/);
+    const buffer = Buffer.from(await response.arrayBuffer());
+    assert.equal(buffer.length, Number(response.headers.get('content-length')));
+    const csv = buffer.toString('utf8');
+    assert.equal(csv.charCodeAt(0), 0xFEFF);
+    assert.equal((csv.match(/"Contacto CSV \d+ Prueba"/g) || []).length, 501);
+    assert.ok(csv.includes('"Ana ""CSV"", Pérez"'));
+    assert.ok(csv.includes('"\'=2+2"'));
+    assert.ok(csv.includes('"\'+541155550000"'));
+    assert.ok(csv.includes('"Clínica","Profesional","0","Pendiente"'));
+  });
 });

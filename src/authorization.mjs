@@ -101,6 +101,7 @@ const routeRules = [
   ["GET", /^\/api\/admin\/patients$/, "patient_intakes.read"],
   ["DELETE", /^\/api\/admin\/patients\/\d+$/, "records.delete"],
   ["GET", /^\/api\/admin\/contacts$/, "contacts.read"],
+  ["GET", /^\/api\/admin\/contacts\.csv$/, "contacts.read"],
   ["DELETE", /^\/api\/admin\/contacts\/\d+$/, "records.delete"],
   ["GET", /^\/api\/admin\/congress-registrations$/, "contacts.read"],
   ["GET", /^\/api\/admin\/congress-registrations\.csv$/, "contacts.read"],

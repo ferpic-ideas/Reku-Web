@@ -3404,7 +3404,16 @@
               </select>
             </label>
           </div>
-          <span class="toolbar-count">Total: ${items.length}</span>
+          <div class="toolbar-actions toolbar-end-actions">
+            <a
+              class="secondary-button"
+              href="/api/admin/contacts.csv"
+              download="reku-contactos-sitio-web.csv"
+            >
+              Descargar CSV
+            </a>
+            <span class="toolbar-count">Total: ${items.length}</span>
+          </div>
         </div>
         <div class="table-wrap">
           <table>

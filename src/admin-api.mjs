@@ -1216,6 +1216,42 @@ const mapContact = (row) => ({
   created_at: row.created_at,
 });
 
+const downloadContactsCsv = async (response) => {
+  const result = await query('SELECT * FROM contacts ORDER BY created_at DESC, id DESC');
+  const csv = serializeCsv(
+    [
+      "ID", "Fecha", "Nombre y apellido", "Correo electrónico",
+      "Teléfono / WhatsApp", "Organización", "Rol", "Pacientes", "Estado del email",
+    ],
+    result.rows.map((contact) => [
+      contact.id,
+      contact.created_at ? new Date(contact.created_at).toISOString() : "",
+      [contact.nombre, contact.apellido].filter(Boolean).join(" ").trim(),
+      contact.email,
+      contact.telefono,
+      contact.organizacion,
+      contact.rol,
+      contact.pacientes,
+      contact.email_error
+        ? `Error: ${contact.email_error}`
+        : contact.email_message_id ? "Enviado" : "Pendiente",
+    ]),
+  );
+  response.writeHead(
+    200,
+    withSecurityHeaders(
+      {
+        "Content-Type": "text/csv; charset=utf-8",
+        "Content-Length": String(Buffer.byteLength(csv)),
+        "Content-Disposition": 'attachment; filename="reku-contactos-sitio-web.csv"',
+        "Cache-Control": "no-store",
+      },
+      { privateRoute: true },
+    ),
+  );
+  response.end(csv);
+};
+
 const congressRegistrationSelect = `
   SELECT
     id,
@@ -3488,6 +3524,10 @@ export const handleAdminApi = async (request, response, url) => {
 
     if (pathname === "/api/admin/contacts" && request.method === "GET") {
       await listContacts(url, response);
+      return true;
+    }
+    if (pathname === "/api/admin/contacts.csv" && request.method === "GET") {
+      await downloadContactsCsv(response);
       return true;
     }
     const contactMatch = pathname.match(/^\/api\/admin\/contacts\/(\d+)$/);
