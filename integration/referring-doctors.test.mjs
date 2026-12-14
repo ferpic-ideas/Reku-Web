@@ -37,13 +37,16 @@ test('prescriptions identify referring doctors and drive authorized, reconciled 
   });
   await initDb();
   await initDb(); // Migration is applied once even across repeated app startup.
+  const { handleBookingApi } = await import('../src/booking-api.mjs');
   const { handleAdminApi } = await import('../src/admin-api.mjs');
   const { sendJson } = await import('../src/http.mjs');
   const { createSessionToken } = await import('../src/security.mjs');
   const { saveClinicalDocument, saveIntakeMedicalOrder } = await import('../src/appointment-documents.mjs');
   const { processNextMedicalOrderReferral } = await import('../src/referring-doctors.mjs');
   handler = async (request, response) => {
-    if (!await handleAdminApi(request, response, new URL(request.url, base))) sendJson(response, 404, {});
+    const url = new URL(request.url, base);
+    if (url.pathname.startsWith('/api/booking/') && await handleBookingApi(request, response, url)) return;
+    if (!await handleAdminApi(request, response, url)) sendJson(response, 404, {});
   };
   const professional = await one(`INSERT INTO professionals (name,email) VALUES ('Kinesiólogo de prueba','kine@referrals.test') RETURNING id`);
   const credentials = {};
@@ -233,6 +236,74 @@ test('prescriptions identify referring doctors and drive authorized, reconciled 
     assert.equal((await api(path, { method: 'PUT', body: { unidentified: true }, headers: { Cookie: credentials.admin.Cookie, Origin: base } })).status, 403);
     assert.equal((await api(path, { method: 'PUT', body: { doctor_id: 99999999 } })).status, 422);
     assert.equal((await api('/api/admin/medical-order-referrals/99999999')).status, 404);
+  });
+
+  await t.test('the waiting room attributes only the latest valid prescription to this appointment', async () => {
+    const { createPatientAppointmentAccessLink, exchangePatientAppointmentAccessLink, patientAppointmentSessionCookie } =
+      await import('../src/patient-appointment-links.mjs');
+    const a = await appointment({ payment_status: 'approved', amount: 300 });
+    await query("UPDATE appointments SET patient_email='patient@example.test' WHERE id=$1", [a.id]);
+    const link = await createPatientAppointmentAccessLink({ appointmentId: a.id });
+    const session = await exchangePatientAppointmentAccessLink(link.token);
+    const headers = { Origin: base, Cookie: patientAppointmentSessionCookie(session.token).split(';')[0] };
+    const url = base + '/api/booking/manage/medical-order';
+    const upload = (bytes = file.buffer, options = headers) => {
+      const data = new FormData();
+      data.set('medical_order', new Blob([bytes], { type: 'application/pdf' }), 'receta.pdf');
+      return fetch(url, { method: 'PUT', headers: options, body: data });
+    };
+    const current = () => one(`SELECT medical_order_referral_id AS id, r.status, d.name FROM appointments a
+      LEFT JOIN medical_order_referrals r ON r.id=a.medical_order_referral_id
+      LEFT JOIN referring_doctors d ON d.id=r.referring_doctor_id WHERE a.id=$1`, [a.id]);
+    assert.equal((await upload(file.buffer, { Origin: base })).status, 401);
+    assert.equal((await upload(file.buffer, { Cookie: headers.Cookie })).status, 403);
+    assert.equal((await current()).id, null);
+    assert.equal((await upload()).status, 201);
+    assert.equal((await current()).status, 'pending');
+    await run(async () => recognized('Alba Vallejos'));
+    assert.equal((await current()).name, 'Alba Vallejos');
+    assert.equal((await upload('invalid')).status, 415);
+    assert.equal((await current()).name, 'Alba Vallejos');
+
+    const originalReferral = (await current()).id;
+    const original = await one("SELECT * FROM appointment_documents WHERE appointment_id=$1", [a.id]);
+    const other = await appointment();
+    await document(other.id, { storagePath: original.storage_path, mimeType: original.mime_type,
+      sizeBytes: original.size_bytes, originalName: original.original_name });
+    await query("INSERT INTO appointment_documents (appointment_id,kind,external_url) VALUES ($1,'link','https://example.test/estudio')", [a.id]);
+    await query('UPDATE appointments SET medical_order_required=true WHERE id=$1', [a.id]);
+    const replacement = await upload();
+    assert.equal(replacement.status, 201);
+    assert.equal((await replacement.json()).documents[0].can_delete, false);
+    assert.equal((await current()).name, null);
+    assert.deepEqual(await readFile(join(process.env.PRIVATE_UPLOAD_ROOT, original.storage_path)), file.buffer);
+
+    // Finish the older OCR after a newer upload and recognition have succeeded.
+    let latest;
+    await run(async () => {
+      latest = (await (await upload()).json()).documents[0];
+      await run(async () => recognized('Tomás Medina'));
+      return recognized('Lucas Pereyra');
+    });
+    assert.equal((await current()).name, 'Tomás Medina');
+    assert.equal((await one("SELECT count(*)::int AS n FROM referring_doctors WHERE name='Lucas Pereyra'")).n, 0);
+    const rows = (await api('/api/admin/referring-doctors')).body.doctors;
+    assert.equal(rows.find(d => d.name === 'Tomás Medina').collected_amount, 300);
+    assert.equal(rows.find(d => d.name === 'Alba Vallejos').collected_amount, 0);
+    assert.equal((await one('SELECT medical_order_referral_id FROM appointments WHERE id=$1', [other.id])).medical_order_referral_id, originalReferral);
+    const documents = (await (await fetch(base + '/api/booking/manage/appointment', { headers })).json()).appointment.documents;
+    assert.equal(documents.length, 2);
+    assert.deepEqual(documents.filter(d => d.purpose === 'medical_order').map(d => d.id), [latest.id]);
+    assert.equal((await fetch(base + latest.url, { method: 'DELETE', headers })).status, 404);
+    await query('UPDATE appointments SET medical_order_required=false WHERE id=$1', [a.id]);
+    assert.equal((await fetch(base + latest.url, { method: 'DELETE', headers })).status, 200);
+    assert.equal((await current()).id, null);
+    const concurrent = await Promise.all([upload(), upload()]);
+    assert.ok(concurrent.every(result => result.status === 201));
+    const active = await query(`SELECT d.id, r.id AS referral_id FROM appointment_documents d
+      JOIN medical_order_referrals r USING (storage_path) WHERE d.appointment_id=$1 AND d.purpose='medical_order'`, [a.id]);
+    assert.equal(active.rowCount, 1);
+    assert.equal(active.rows[0].referral_id, (await current()).id);
   });
 
   await t.test('upgrade backfills old prescriptions, deduplicates shared files and classifies direct treatments', async () => {

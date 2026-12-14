@@ -66,6 +66,7 @@ import {
   mapAppointmentDocument,
   normalizeDocumentLinks,
   removeClinicalDocuments,
+  removeUnreferencedClinicalDocuments,
   mapPatientAppointmentDocument,
   listPatientAppointmentDocuments,
   streamPatientAppointmentDocument,
@@ -2085,14 +2086,19 @@ const saveAppointmentDocuments = async (
   request,
   response,
   appointmentId,
-  { source = "/turnos/", mapDocument = mapAppointmentDocument } = {},
+  { source = "/turnos/", mapDocument = mapAppointmentDocument, medicalOrder = false } = {},
 ) => {
   const { fields, files } = await parseMultipartForm(request, {
-    maxFiles: 5,
+    maxBytes: medicalOrder ? Math.min(config.uploadMaxBytes, 10 * 1024 * 1024) : config.uploadMaxBytes,
+    maxFiles: medicalOrder ? 1 : 5,
     collectFiles: true,
   });
-  const uploadedFiles = files.documents || [];
-  const links = normalizeDocumentLinks(fields.links_json || "[]");
+  const uploadedFiles = (medicalOrder ? files.medical_order : files.documents) || [];
+  const links = medicalOrder ? [] : normalizeDocumentLinks(fields.links_json || "[]");
+  if (medicalOrder && uploadedFiles.length !== 1) {
+    sendJson(response, 422, { error: "Seleccioná un archivo de receta." });
+    return;
+  }
   if (!uploadedFiles.length && !links.length) {
     sendJson(response, 422, { error: "Adjuntá al menos un archivo o enlace." });
     return;
@@ -2101,38 +2107,39 @@ const saveAppointmentDocuments = async (
     sendJson(response, 422, { error: "Podés compartir hasta 8 elementos por vez." });
     return;
   }
-  const existing = await one(
-    `
-      SELECT COUNT(*) AS document_count, COALESCE(SUM(size_bytes), 0) AS total_bytes
-      FROM appointment_documents
-      WHERE appointment_id = $1
-    `,
-    [appointmentId],
-  );
-  const nextCount = Number(existing.document_count || 0) + uploadedFiles.length + links.length;
-  const nextBytes =
-    Number(existing.total_bytes || 0) +
-    uploadedFiles.reduce((total, file) => total + Number(file.buffer?.length || 0), 0);
-  if (nextCount > 20 || nextBytes > 30 * 1024 * 1024) {
-    sendJson(response, 422, {
-      error: "Este turno alcanzó el límite de documentación compartida.",
-    });
-    return;
-  }
-
   const savedFiles = [];
+  let created;
+  let replacedPaths = [];
   try {
     for (const file of uploadedFiles) {
       savedFiles.push(await saveClinicalDocument(file, appointmentId));
     }
-    const created = await tx(async (client) => {
+    created = await tx(async (client) => {
+      // Serialize changes to this appointment so a replacement is atomic even
+      // if two tabs upload at once or the patient deletes the current order.
+      const appointment = (await client.query(`
+        SELECT status, medical_order_required FROM appointments WHERE id = $1 FOR UPDATE
+      `, [appointmentId])).rows[0];
+      if (appointment?.status !== 'confirmed') throw new Error('DOCUMENT_APPOINTMENT_NOT_CONFIRMED');
+      if (medicalOrder) {
+        const previous = await client.query(`DELETE FROM appointment_documents
+          WHERE appointment_id = $1 AND purpose = 'medical_order' AND uploaded_by = 'patient'
+          RETURNING storage_path`, [appointmentId]);
+        replacedPaths = previous.rows.map(row => row.storage_path);
+      }
+      const totals = (await client.query(`SELECT COUNT(*) AS count, COALESCE(SUM(size_bytes), 0) AS bytes
+        FROM appointment_documents WHERE appointment_id = $1`, [appointmentId])).rows[0];
+      const newBytes = savedFiles.reduce((sum, file) => sum + file.sizeBytes, 0);
+      if (Number(totals.count) + savedFiles.length + links.length > 20 || Number(totals.bytes) + newBytes > 30 * 1024 * 1024) {
+        throw new Error('APPOINTMENT_DOCUMENT_LIMIT');
+      }
       const rows = [];
       for (const file of savedFiles) {
         const result = await client.query(
           `
             INSERT INTO appointment_documents
-              (appointment_id, kind, original_name, storage_path, mime_type, size_bytes)
-            VALUES ($1, 'file', $2, $3, $4, $5)
+              (appointment_id, kind, original_name, storage_path, mime_type, size_bytes, purpose)
+            VALUES ($1, 'file', $2, $3, $4, $5, $6)
             RETURNING *
           `,
           [
@@ -2141,9 +2148,10 @@ const saveAppointmentDocuments = async (
             file.storagePath,
             file.mimeType,
             file.sizeBytes,
+            medicalOrder ? "medical_order" : "study",
           ],
         );
-        rows.push(result.rows[0]);
+        rows.push({ ...result.rows[0], can_delete: !medicalOrder || !appointment.medical_order_required });
       }
       for (const externalUrl of links) {
         const result = await client.query(
@@ -2157,25 +2165,23 @@ const saveAppointmentDocuments = async (
         );
         rows.push(result.rows[0]);
       }
+      await client.query('INSERT INTO audit_events (event_type, detail) VALUES ($1, $2::jsonb)', [
+        medicalOrder ? 'patient.appointment.medical_order.uploaded' : 'appointment.documents.uploaded',
+        JSON.stringify({ appointment_id: appointmentId, file_count: savedFiles.length, link_count: links.length, source }),
+      ]);
       return rows;
-    });
-    await recordAudit("appointment.documents.uploaded", {
-      detail: {
-        appointment_id: appointmentId,
-        file_count: savedFiles.length,
-        link_count: links.length,
-        source,
-      },
-    });
-    sendJson(response, 201, {
-      ok: true,
-      documents: created.map(mapDocument),
-      message: "La documentación se compartió con tu profesional.",
     });
   } catch (error) {
     await removeClinicalDocuments(savedFiles.map((file) => file.storagePath));
     throw error;
   }
+
+  await removeUnreferencedClinicalDocuments(replacedPaths);
+  sendJson(response, 201, {
+    ok: true,
+    documents: created.map(mapDocument),
+    message: medicalOrder ? "La receta quedó guardada para este turno." : "La documentación se compartió con tu profesional.",
+  });
 };
 
 const uploadAppointmentDocuments = async (
@@ -2201,7 +2207,7 @@ const uploadAppointmentDocuments = async (
   await saveAppointmentDocuments(request, response, appointmentId);
 };
 
-const uploadManagedAppointmentDocuments = async (request, response) => {
+const uploadManagedAppointmentDocuments = async (request, response, medicalOrder = false) => {
   enforcePatientAppointmentOrigin(request);
   const { appointment } = await requireManagedAppointment(request);
   if (appointment.status !== "confirmed") {
@@ -2213,6 +2219,7 @@ const uploadManagedAppointmentDocuments = async (request, response) => {
   await saveAppointmentDocuments(request, response, appointment.id, {
     source: "/turnos/?manage=1",
     mapDocument: mapPatientAppointmentDocument,
+    medicalOrder,
   });
 };
 
@@ -2607,6 +2614,11 @@ export const handleBookingApi = async (request, response, url) => {
       return true;
     }
 
+    if (pathname === "/api/booking/manage/medical-order" && request.method === "PUT") {
+      await uploadManagedAppointmentDocuments(request, response, true);
+      return true;
+    }
+
     const managedDocumentMatch = pathname.match(/^\/api\/booking\/manage\/documents\/(\d+)$/);
     if (managedDocumentMatch && ['GET', 'HEAD', 'DELETE'].includes(request.method)) {
       if (request.method === 'DELETE') enforcePatientAppointmentOrigin(request);
@@ -2617,7 +2629,7 @@ export const handleBookingApi = async (request, response, url) => {
       } else if (request.method === 'DELETE') {
         const removed = await deletePatientAppointmentDocument(documentId, appointment.id);
         sendJson(response, removed ? 200 : 404, removed
-          ? { ok: true, message: 'El estudio se eliminó de este turno.' }
+          ? { ok: true, message: 'El documento se eliminó de este turno.' }
           : { error: 'Estudio no encontrado o no disponible para eliminar.' });
       } else {
         await streamPatientAppointmentDocument(request, response, documentId, appointment.id);
@@ -2796,7 +2808,16 @@ export const handleBookingApi = async (request, response, url) => {
       return true;
     }
     if (error.message === "TOO_MANY_FILES") {
-      sendJson(response, 422, { error: "Podés adjuntar hasta 5 archivos por vez." });
+      sendJson(response, 422, { error: pathname === "/api/booking/manage/medical-order"
+        ? "Seleccioná un solo archivo de receta." : "Podés adjuntar hasta 5 archivos por vez." });
+      return true;
+    }
+    if (error.message === 'DOCUMENT_APPOINTMENT_NOT_CONFIRMED') {
+      sendJson(response, 409, { error: 'La documentación sólo puede enviarse para un turno confirmado.' });
+      return true;
+    }
+    if (error.message === 'APPOINTMENT_DOCUMENT_LIMIT') {
+      sendJson(response, 422, { error: 'Este turno alcanzó el límite de documentación compartida.' });
       return true;
     }
     if (error.message === "INVALID_APPOINTMENT_DOCUMENT") {

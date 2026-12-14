@@ -3,18 +3,18 @@ import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import vm from 'node:vm';
 
-const setup = async (success = true) => {
+const setup = async (success = true, fetchImpl) => {
   const source = await readFile(new URL('../agenda/app.js', import.meta.url), 'utf8');
   const app = { innerHTML: '', querySelector: () => null, querySelectorAll: () => [] };
   const context = {
     document: { documentElement: { dataset: {} }, getElementById: () => app },
     window: { location: { search: '', hash: '' } },
     URLSearchParams, URL, FormData,
-    fetch: async () => ({ ok: success, json: async () => success
+    fetch: fetchImpl || (async () => ({ ok: success, json: async () => success
       ? { documents: [{ kind: 'link', name: 'Estudio' }], message: 'Documentación compartida.' }
-      : { error: 'No se pudo compartir.' } }),
+      : { error: 'No se pudo compartir.' } })),
   };
-  vm.runInNewContext(source.replace('  loadInitial();', '  globalThis.bookingTest = { state, submitDocuments, renderDocumentsCard, submitManagementDocuments, deleteManagementDocument, renderManagementSentDocuments, renderDocumentDeleteModal, renderMeetLobby, renderAppointmentManagement };'), context);
+  vm.runInNewContext(source.replace('  loadInitial();', '  globalThis.bookingTest = { state, submitDocuments, uploadManagementMedicalOrder, renderDocumentsCard, submitManagementDocuments, deleteManagementDocument, renderManagementSentDocuments, renderDocumentDeleteModal, renderMeetLobby, renderAppointmentManagement };'), context);
   const { state } = context.bookingTest;
   state.loading = false;
   state.step = 6;
@@ -105,4 +105,25 @@ test('failed upload stays open, keeps the draft and never shows a success confir
   assert.match(page.app.innerHTML, /No se pudo compartir\./);
   assert.match(page.app.innerHTML, /id="appointment-documents-form"/);
   assert.doesNotMatch(page.app.innerHTML, /documents-confirmation/);
+});
+
+test('patients can add and replace the current prescription in the waiting room and management screens', async () => {
+  const page = await setup(true, async (url, request) => {
+    assert.equal(url, '/api/booking/manage/medical-order');
+    assert.equal(request.method, 'PUT');
+    assert.ok(request.body.get('medical_order'));
+    return { ok: true, json: async () => ({ documents: [{ id: 3, kind: 'file', purpose: 'medical_order', name: 'Última receta' }] }) };
+  });
+  prepareManaged(page);
+  for (const render of [page.renderMeetLobby, page.renderAppointmentManagement]) {
+    assert.match(render(), /Subir receta/);
+  }
+  page.state.management.appointment.documents[0].purpose = 'medical_order';
+  await page.uploadManagementMedicalOrder(new Blob(['%PDF-test'], { type: 'application/pdf' }));
+  for (const render of [page.renderMeetLobby, page.renderAppointmentManagement]) {
+    assert.match(render(), /Cambiar receta/);
+    assert.match(render(), /Última receta/);
+    assert.doesNotMatch(render(), /ficticia/);
+    assert.match(render(), /Ver enlace/);
+  }
 });

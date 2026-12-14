@@ -33,6 +33,11 @@ servicio, acuerdo e importe cobrado. El médico también aparece en Turnos.
   que lo utilizan. Una corrección actualiza la atribución de todos esos turnos.
   Sin receta se muestra **Sin receta**; nunca se inventa una derivación.
 
+Desde la sala de espera o la gestión del turno, el paciente puede usar **Subir receta**
+o **Cambiar receta**. Al guardar el archivo, el turno pasa a la nueva receta y queda
+pendiente de lectura. Si el nombre es dudoso, pasa a revisión. Los reportes atribuyen
+el turno y su recaudación al médico de la receta vigente. Los estudios se cargan por separado.
+
 ## Estadísticas
 
 - Consultas/tratamientos cuentan reservas con estado `confirmed`, separadas por

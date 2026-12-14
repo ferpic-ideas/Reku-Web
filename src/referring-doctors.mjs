@@ -67,9 +67,18 @@ export const processNextMedicalOrderReferral = async ({
       if (suggestions.some(doctor => normalizeDoctorName(doctor.name) === normalizeDoctorName(assisted.name))) result = assisted;
     }
     await tx(async client => {
-      const current = (await client.query(`SELECT * FROM medical_order_referrals
+      const current = (await client.query(`SELECT EXISTS (
+          SELECT 1 FROM appointments a WHERE a.medical_order_referral_id = r.id
+        ) AS in_use FROM medical_order_referrals r
         WHERE id = $1 AND status = 'processing' AND lease_token = $2 FOR UPDATE`, [job.id, job.lease_token])).rows[0];
       if (!current) return;
+      if (!current.in_use) {
+        // The last appointment replaced this file during recognition. Leave it
+        // eligible only if another appointment actually uses it in the future.
+        await client.query(`UPDATE medical_order_referrals SET status = 'pending', attempts = 0,
+          locked_at = NULL, lease_token = NULL, updated_at = NOW() WHERE id = $1`, [job.id]);
+        return;
+      }
       // Refresh the dictionary: another worker/reviewer may have added this name.
       const latestDoctors = (await client.query('SELECT id, name FROM referring_doctors ORDER BY id')).rows;
       const resolved = resolveDoctorRecognition(result, latestDoctors, excludedNames);

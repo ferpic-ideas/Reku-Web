@@ -172,29 +172,41 @@ export const listPatientAppointmentDocuments = async (appointmentId) => {
   return result.rows.map(mapPatientAppointmentDocument);
 };
 
+export const removeUnreferencedClinicalDocuments = async (paths) => {
+  if (!paths.length) return;
+  // Intake orders can back multiple appointments, including future bookings.
+  const unused = await query(`SELECT DISTINCT path FROM unnest($1::text[]) AS paths(path)
+    WHERE path IS NOT NULL AND NOT EXISTS (SELECT 1 FROM patient_intake_medical_orders WHERE storage_path = path)
+      AND NOT EXISTS (SELECT 1 FROM appointment_documents WHERE storage_path = path)`, [paths]);
+  await removeClinicalDocuments(unused.rows.map(row => row.path));
+};
+
 export const deletePatientAppointmentDocument = async (documentId, appointmentId) => {
   const removed = await tx(async client => {
+    await client.query('SELECT id FROM appointments WHERE id = $1 FOR UPDATE', [appointmentId]);
     const result = await client.query(`DELETE FROM appointment_documents document
       USING appointments appointment
       WHERE document.id = $1 AND document.appointment_id = $2
         AND document.uploaded_by = 'patient' AND appointment.id = document.appointment_id
         AND appointment.status = 'confirmed'
         AND NOT (document.purpose = 'medical_order' AND appointment.medical_order_required)
-      RETURNING document.id, document.storage_path`, [documentId, appointmentId]);
+      RETURNING document.id, document.storage_path, document.purpose`, [documentId, appointmentId]);
     const row = result.rows[0];
     if (!row) return null;
+    if (row.purpose === 'medical_order') {
+      await client.query(`UPDATE appointments SET medical_order_referral_id = (
+        SELECT r.id FROM appointment_documents d JOIN medical_order_referrals r USING (storage_path)
+        WHERE d.appointment_id = $1 AND d.purpose = 'medical_order' AND d.kind = 'file'
+        ORDER BY d.created_at DESC, d.id DESC LIMIT 1
+      ) WHERE id = $1`, [appointmentId]);
+    }
     await client.query(`INSERT INTO audit_events (event_type, detail) VALUES ($1, $2::jsonb)`, [
       'patient.appointment.document.deleted',
       JSON.stringify({ appointment_document_id: Number(row.id), appointment_id: Number(appointmentId) }),
     ]);
     return row;
   });
-  if (removed?.storage_path) {
-    // Intake orders can back more than one appointment. Do not remove a shared file.
-    const referenced = await one(`SELECT 1 FROM patient_intake_medical_orders WHERE storage_path = $1
-      UNION ALL SELECT 1 FROM appointment_documents WHERE storage_path = $1 LIMIT 1`, [removed.storage_path]);
-    if (!referenced) await removeClinicalDocuments([removed.storage_path]);
-  }
+  if (removed?.storage_path) await removeUnreferencedClinicalDocuments([removed.storage_path]);
   return Boolean(removed);
 };
 

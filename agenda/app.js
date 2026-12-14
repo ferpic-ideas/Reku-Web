@@ -76,6 +76,8 @@
     },
     management: {
       appointment: null,
+      uploadingMedicalOrder: false,
+      medicalOrderError: '',
       deletingDocumentId: null,
       documentDeletePending: null,
       documentDeleteError: '',
@@ -299,10 +301,25 @@
     }
   }
 
-  async function loadManagedAppointment() {
+  function applyManagedAppointment(appointment, documentsBeforeRequest) {
+    if (!appointment) return;
+    // A file upload or deletion can finish while a room refresh is in flight.
+    const current = state.management.appointment;
+    if (current?.id === appointment.id && current.documents !== documentsBeforeRequest) {
+      appointment.documents = current.documents;
+    }
+    state.management.appointment = appointment;
+  }
+
+  async function refreshManagedAppointment() {
+    const documents = state.management.appointment?.documents;
     const payload = await api('/api/booking/manage/appointment');
-    state.management.appointment = payload.appointment;
-    const date = payload.appointment?.date;
+    applyManagedAppointment(payload.appointment, documents);
+  }
+
+  async function loadManagedAppointment() {
+    await refreshManagedAppointment();
+    const date = state.management.appointment?.date;
     if (date) state.management.month = new Date(`${date}T12:00:00`);
     state.step = meetLobbyRequested ? 9 : 8;
   }
@@ -310,10 +327,11 @@
   async function loadMeetLobbyStatus() {
     state.management.meetLobby.loading = !state.management.meetLobby.status;
     try {
+      const documents = state.management.appointment?.documents;
       const payload = await api('/api/booking/manage/meet-status', {
         method: 'POST',
       });
-      state.management.appointment = payload.appointment || state.management.appointment;
+      applyManagedAppointment(payload.appointment, documents);
       state.management.meetLobby.status = payload.waiting_room || null;
       state.management.meetLobby.error = '';
     } catch (error) {
@@ -911,6 +929,28 @@
       management.documentsError = error.message;
     } finally {
       management.documentsUploading = false;
+      render();
+    }
+  }
+
+  async function uploadManagementMedicalOrder(file) {
+    const management = state.management;
+    if (!file || management.uploadingMedicalOrder) return;
+    management.medicalOrderError = '';
+    management.documentsMessage = '';
+    management.uploadingMedicalOrder = true;
+    render();
+    try {
+      const data = new FormData();
+      data.set('medical_order', file);
+      const payload = await api('/api/booking/manage/medical-order', { method: 'PUT', body: data });
+      const documents = management.appointment.documents || [];
+      management.appointment.documents = [...documents.filter(item => item.purpose !== 'medical_order'), ...payload.documents];
+      management.documentsMessage = payload.message;
+    } catch (error) {
+      management.medicalOrderError = error.message;
+    } finally {
+      management.uploadingMedicalOrder = false;
       render();
     }
   }
@@ -1626,21 +1666,31 @@
     `;
   }
 
+  function renderMedicalOrderAction() {
+    const { appointment, uploadingMedicalOrder } = state.management;
+    if (appointment?.status !== 'confirmed') return '';
+    const hasOrder = appointment.documents?.some(item => item.purpose === 'medical_order');
+    const label = hasOrder ? 'Cambiar receta' : 'Subir receta';
+    return `<button type="button" class="secondary-button" data-action="upload-medical-order"
+      ${uploadingMedicalOrder ? 'disabled' : ''}>${uploadingMedicalOrder ? 'Subiendo receta…' : label}</button>`;
+  }
+
   function renderManagementSentDocuments() {
     const management = state.management;
     const documents = management.appointment?.documents || [];
-    if (!documents.length && !management.documentsMessage) return '';
+    if (!documents.length && !management.documentsMessage && !management.medicalOrderError) return '';
     return `<section class="management-sent-documents" aria-labelledby="sent-documents-title">
-      <h3 id="sent-documents-title">Estudios enviados</h3>
+      <h3 id="sent-documents-title">${documents.some(item => item.purpose === 'medical_order') ? 'Documentación enviada' : 'Estudios enviados'}</h3>
       ${documents.length ? `<ul>${documents.map(item => `<li>
         <div class="sent-document-info">
           <a href="${escapeHtml(item.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(item.kind === 'link' ? item.url : item.name)}</a>
           <small>${item.kind === 'link' ? 'Enlace al estudio' : 'Archivo'} · <a href="${escapeHtml(item.url)}" target="_blank" rel="noopener noreferrer">Ver ${item.kind === 'link' ? 'enlace' : 'archivo'}</a></small>
         </div>
-        ${management.appointment.status === 'confirmed' && item.can_delete !== false ? `<button type="button" class="document-delete-button" data-action="delete-management-document" data-id="${Number(item.id)}" aria-label="Eliminar ${escapeHtml(item.kind === 'link' ? item.url : item.name)}" title="Eliminar estudio" ${management.deletingDocumentId ? 'disabled' : ''}>
+        ${management.appointment.status === 'confirmed' && item.can_delete !== false ? `<button type="button" class="document-delete-button" data-action="delete-management-document" data-id="${Number(item.id)}" aria-label="Eliminar ${escapeHtml(item.kind === 'link' ? item.url : item.name)}" title="Eliminar documento" ${management.deletingDocumentId ? 'disabled' : ''}>
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6M10 11v5M14 11v5" /></svg>
         </button>` : ''}
-      </li>`).join('')}</ul>` : '<p>No hay estudios enviados para este turno.</p>'}
+      </li>`).join('')}</ul>` : '<p>No hay documentación enviada para este turno.</p>'}
+      ${management.medicalOrderError ? `<div class="document-status error" role="alert">${escapeHtml(management.medicalOrderError)}</div>` : ''}
       ${management.documentsMessage ? `<div class="document-status ok" role="status">${escapeHtml(management.documentsMessage)}</div>` : ''}
     </section>`;
   }
@@ -1651,13 +1701,13 @@
     const item = (management.appointment?.documents || []).find(item => Number(item.id) === management.documentDeletePending);
     return `<div class="booking-modal-backdrop" data-action="close-document-delete" role="presentation">
       <section class="booking-modal" role="dialog" aria-modal="true" aria-labelledby="document-delete-title">
-        <h2 id="document-delete-title">¿Eliminar este estudio?</h2>
+        <h2 id="document-delete-title">${item?.purpose === 'medical_order' ? '¿Eliminar esta receta?' : '¿Eliminar este estudio?'}</h2>
         <p class="document-delete-name">${escapeHtml(item?.kind === 'link' ? item.url : item?.name || 'Estudio')}</p>
         <p>Se quitará de este turno y el profesional dejará de verlo. Si lo necesitás, podés volver a enviarlo.</p>
         ${management.documentDeleteError ? `<div class="document-status error" role="alert">${escapeHtml(management.documentDeleteError)}</div>` : ''}
         <div class="booking-modal-actions">
           <button type="button" class="secondary-button" data-action="close-document-delete" ${management.deletingDocumentId ? 'disabled' : ''}>Volver</button>
-          <button type="button" class="danger-outline-button" data-action="confirm-document-delete" ${management.deletingDocumentId ? 'disabled' : ''}>${management.deletingDocumentId ? 'Eliminando…' : 'Eliminar estudio'}</button>
+          <button type="button" class="danger-outline-button" data-action="confirm-document-delete" ${management.deletingDocumentId ? 'disabled' : ''}>${management.deletingDocumentId ? 'Eliminando…' : item?.purpose === 'medical_order' ? 'Eliminar receta' : 'Eliminar estudio'}</button>
         </div>
       </section>
     </div>`;
@@ -1741,6 +1791,7 @@
           ${meetCard}
           ${renderManagementSentDocuments()}
           <div class="management-actions">
+            ${renderMedicalOrderAction()}
             ${
               appointment.status === 'confirmed'
                 ? `${appointment.triage_url ? `<a class="primary-button" href="${escapeHtml(appointment.triage_url)}" target="_blank" rel="noopener noreferrer">Completar cuestionario</a>` : ''}
@@ -1837,6 +1888,7 @@
           ${management.meetLobby.error ? `<div class="document-status error">${escapeHtml(management.meetLobby.error)} La pantalla volverá a intentarlo automáticamente.</div>` : ''}
           ${renderManagementSentDocuments()}
           <div class="management-actions meet-lobby-actions">
+            ${renderMedicalOrderAction()}
             ${appointment.triage_url ? `<a class="primary-button" href="${escapeHtml(appointment.triage_url)}" target="_blank" rel="noopener noreferrer">Completar cuestionario</a>` : ''}
             <button
               type="button"
@@ -2182,6 +2234,13 @@
         if (action === 'enter-management-meet') {
           await enterManagedMeet();
         }
+        if (action === 'upload-medical-order' && !state.management.uploadingMedicalOrder) {
+          const picker = document.createElement('input');
+          picker.type = 'file';
+          picker.accept = 'application/pdf,image/jpeg,image/png,image/webp';
+          picker.addEventListener('change', () => uploadManagementMedicalOrder(picker.files[0]), { once: true });
+          picker.click();
+        }
         if (action === 'toggle-management-documents') {
           const openingDocuments = !state.management.documentsOpen;
           state.management.documentsOpen = openingDocuments;
@@ -2297,8 +2356,7 @@
     refreshingConsultation = true;
     try {
       if (state.management.appointment && [8, 9].includes(state.step)) {
-        const payload = await api('/api/booking/manage/appointment');
-        state.management.appointment = payload.appointment;
+        await refreshManagedAppointment();
         render();
       } else if (state.step === 6 && state.appointment?.status === 'confirmed') {
         await loadTriage();
