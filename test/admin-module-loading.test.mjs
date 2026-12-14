@@ -97,8 +97,10 @@ test("admin loads only the active module data and reuses fresh references", asyn
       return payload;
     },
   });
-  const fetch = async (path) => {
+  const delayed = new Map();
+  const fetch = async (path, options) => {
     requests.push(path);
+    if (delayed.has(path)) return delayed.get(path)(options);
     if (path === "/api/admin/auth/me") {
       return jsonResponse({
         user: {
@@ -174,6 +176,7 @@ test("admin loads only the active module data and reuses fresh references", asyn
   };
 
   vm.runInNewContext(source, {
+    AbortController,
     console,
     Date,
     document,
@@ -196,8 +199,7 @@ test("admin loads only the active module data and reuses fresh references", asyn
     "/api/admin/professionals",
   ]));
 
-  const clickModule = async (module) => {
-    const before = requests.length;
+  const click = module => {
     moduleHandlers.get(module)({
       preventDefault() {},
       defaultPrevented: false,
@@ -207,6 +209,10 @@ test("admin loads only the active module data and reuses fresh references", asyn
       shiftKey: false,
       altKey: false,
     });
+  };
+  const clickModule = async module => {
+    const before = requests.length;
+    click(module);
     await flushAsyncWork();
     return requests.slice(before);
   };
@@ -227,14 +233,8 @@ test("admin loads only the active module data and reuses fresh references", asyn
   assert.deepEqual(await clickModule("patient-intakes"), [
     "/api/admin/patients?page=1&page_size=500",
   ]);
-  assert.deepEqual(await clickModule("professionals"), [
-    "/api/admin/professionals",
-  ]);
-  assert.deepEqual(new Set(await clickModule("schedules")), new Set([
-    "/api/admin/professionals",
-    "/api/admin/schedule-blocks?page=1&page_size=500",
-    "/api/admin/agreements",
-  ]));
+  assert.deepEqual(await clickModule("professionals"), []);
+  assert.deepEqual(await clickModule("schedules"), ["/api/admin/schedule-blocks?page=1&page_size=500"]);
   assert.match(html, /<h1>Horarios<\/h1>/);
   assert.ok(html.indexOf('data-module="professionals"') < html.indexOf('data-module="schedules"'));
   assert.ok(html.indexOf('data-module="schedules"') < html.indexOf('data-module="blocks"'));
@@ -252,4 +252,40 @@ test("admin loads only the active module data and reuses fresh references", asyn
   assert.deepEqual(await clickModule("audit"), [
     "/api/admin/audit?page=1&page_size=500",
   ]);
+
+  // Hold the preview open like a slow network. Then switch to the full list,
+  // which uses the same state field, and deliver the stale preview last.
+  let releasePreview, previewSignal;
+  delayed.set('/api/admin/appointments?page=1&page_size=8', ({ signal }) => {
+    previewSignal = signal;
+    return new Promise(resolve => { releasePreview = resolve; });
+  });
+  click('dashboard');
+  assert.match(html, /<h1>Dashboard<\/h1>/);
+  assert.match(html, /role="status">Cargando Dashboard/);
+  assert.ok(previewSignal && !previewSignal.aborted);
+  await clickModule('appointments');
+  assert.equal(previewSignal.aborted, true);
+  releasePreview(jsonResponse({ appointments: [{ id: 42, patient_name: 'STALE' }] }));
+  await flushAsyncWork();
+  assert.match(html, /<h1>Turnos<\/h1>/);
+  assert.doesNotMatch(html, /Cargando Turnos|STALE|Error inesperado/);
+  assert.match(html, /No hay turnos registrados/);
+
+  const contactsUrl = '/api/admin/contacts?page=1&page_size=500';
+  let releaseContacts;
+  delayed.set(contactsUrl, () => new Promise(resolve => { releaseContacts = resolve; }));
+  click('contacts');
+  assert.match(html, /aria-current="page"\s+data-module="contacts"/);
+  assert.match(html, /role="status">Cargando Contactos/);
+  await clickModule('services');
+  releaseContacts(jsonResponse({ contacts: [], pagination: { has_more: true } }));
+  await flushAsyncWork();
+  assert.ok(!requests.includes('/api/admin/contacts?page=2&page_size=500'));
+  assert.doesNotMatch(html, /role="alert"|Cargando Contactos/);
+
+  delayed.set(contactsUrl, async () => { throw new Error('Sin conexión'); });
+  await clickModule('contacts');
+  assert.match(html, /role="alert">No se pudo cargar Contactos: Sin conexión/);
+  assert.match(html, /Reintentar/);
 });

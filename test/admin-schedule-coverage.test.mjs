@@ -62,6 +62,7 @@ async function openCoverage({
     return { ok: true, status: 200, json: async () => payload };
   };
   vm.runInNewContext(source, {
+    AbortController,
     document, fetch, Date: Clock, Intl, FormData, URL, URLSearchParams, console,
     Element: class {}, HTMLAnchorElement: class {},
     window: { location, history: {}, addEventListener() {} },

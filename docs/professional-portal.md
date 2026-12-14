@@ -6,6 +6,8 @@ Cambios de la versión del 18/09/2026.
 
 `GET /api/professional/patients?q=...` incluye pacientes con al menos un turno confirmado del profesional autenticado, aunque todavía no exista una ficha canónica activa. En ese caso usa los datos guardados en el turno, sin crear, reactivar ni modificar fichas. Nunca agrupa personas por nombre o teléfono.
 
+Al confirmar una nueva reserva, si la ficha existente fue desactivada desde Admin, se reactiva y se vincula al turno usando su ID o, si no estaba vinculado, el email normalizado. Esto no crea una ficha duplicada ni sobrescribe sus datos personales con los del formulario público. Las reservas pendientes de pago se reactivan al acreditarse el pago; una notificación repetida de un pago ya confirmado no revierte una eliminación posterior. La reactivación queda registrada en auditoría.
+
 - Las fichas activas conservan su `id` numérico.
 - Las filas obtenidas de turnos sin ficha activa devuelven `id: null`.
 - Todas las filas incluyen `directory_key` (`patient:<id>` o `appointment:<id>`), que identifica la fila para abrir su detalle. No es una credencial ni habilita acceso a otros recursos.

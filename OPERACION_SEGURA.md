@@ -169,6 +169,14 @@ curl -fsSI https://www.reku.io/turnos/
 curl -fsS https://www.reku.io/health
 ```
 
+## Remitente de correo
+
+Todos los correos del proyecto usan `Reku <info@reku.io>` como remitente.
+Mantener `EMAIL_FROM`, `RESEND_FROM_EMAIL` y `SES_FROM_EMAIL` alineados en el
+entorno de despliegue; los valores explícitos del entorno prevalecen sobre los
+defaults del código. El dominio debe estar verificado y habilitado para envío
+en el proveedor activo. Esto no cambia los destinatarios ni el `Reply-To`.
+
 ## Healthchecks
 
 - `GET /health`: readiness pública de Reku. Devuelve `200` cuando PostgreSQL,

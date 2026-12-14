@@ -1,4 +1,5 @@
 import { consultationStatusSql } from './consultation-status.mjs';
+import { handleReferringDoctorsApi } from './referring-doctors-api.mjs';
 import { minimumBookingNoticeHours, parseMinimumBookingNoticeHours } from './agreement-policy.mjs';
 import { adminReportUrl, adminReHubTriageUrl } from './consultation-links.mjs';
 import { readAdminBotReport } from './consultation-bot-access.mjs';
@@ -1638,6 +1639,7 @@ const mapService = (row) => ({
   name: row.name,
   duration_minutes: Number(row.duration_minutes),
   cost_amount: Number(row.cost_amount || 0),
+  referral_kind: row.referral_kind || 'consultation',
   payment_url: row.payment_url || "",
   image_path: row.image_path || "",
   image_url: row.image_path ? `/uploads/${row.image_path}` : "",
@@ -1656,6 +1658,12 @@ const listServices = async (response) => {
   sendJson(response, 200, { services: result.rows.map(mapService) });
 };
 
+const parseReferralKind = value => {
+  if (value === undefined) return undefined;
+  if (['consultation', 'treatment'].includes(value)) return value;
+  throw Object.assign(new Error('SERVICE_REFERRAL_KIND_INVALID'), { statusCode: 422 });
+};
+
 const servicePayloadFromJson = async (request) => {
   const payload = await parseJsonBody(request);
   const name = String(payload.name || "").trim();
@@ -1668,6 +1676,7 @@ const servicePayloadFromJson = async (request) => {
     name,
     duration_minutes: parsePositiveInteger(payload.duration_minutes, { min: 5, max: 480 }),
     cost_amount: parseMoney(payload.cost_amount),
+    referral_kind: parseReferralKind(payload.referral_kind),
     payment_url: optionalUrl(payload.payment_url),
     active: payload.active !== false,
     remove_image: payload.remove_image === true,
@@ -1690,6 +1699,7 @@ const servicePayloadFromMultipart = async (request) => {
         max: 480,
       }),
       cost_amount: parseMoney(fields.cost_amount),
+      referral_kind: parseReferralKind(fields.referral_kind),
       payment_url: optionalUrl(fields.payment_url),
       active: fields.active !== "false",
       remove_image: fields.remove_image === "true",
@@ -1713,8 +1723,8 @@ const createService = async (request, response, user) => {
   const imagePath = await saveServiceImage(payload.files.image);
   const result = await query(
     `
-      INSERT INTO services (name, duration_minutes, cost_amount, payment_url, image_path, active)
-      VALUES ($1, $2, $3, $4, $5, $6)
+      INSERT INTO services (name, duration_minutes, cost_amount, payment_url, image_path, active, referral_kind)
+      VALUES ($1, $2, $3, $4, $5, $6, $7)
       RETURNING *
     `,
     [
@@ -1724,6 +1734,7 @@ const createService = async (request, response, user) => {
       payload.fields.payment_url,
       imagePath || null,
       payload.fields.active,
+      payload.fields.referral_kind || 'consultation',
     ],
   );
   await recordAudit("service.created", {
@@ -1755,6 +1766,7 @@ const updateService = async (request, response, user, id) => {
           payment_url = $4,
           image_path = $5,
           active = $6,
+          referral_kind = $8,
           updated_at = NOW()
       WHERE id = $7
         AND deleted_at IS NULL
@@ -1768,6 +1780,7 @@ const updateService = async (request, response, user, id) => {
       payload.fields.remove_image ? null : imagePath || current.image_path || null,
       payload.fields.active,
       id,
+      payload.fields.referral_kind || current.referral_kind,
     ],
   );
   if (!result.rows[0]) {
@@ -2522,6 +2535,10 @@ const mapAppointment = (row) => ({
   professional_id: Number(row.professional_id),
   service_name: row.service_name || "",
   professional_name: row.professional_name || "",
+  medical_order_referral_id: row.medical_order_referral_id ? Number(row.medical_order_referral_id) : null,
+  referring_doctor_name: row.referring_doctor_name || '',
+  referral_status: row.referral_status || '',
+  referral_kind: row.referral_kind || 'consultation',
   agreement_id: row.agreement_id ? Number(row.agreement_id) : null,
   agreement_name: row.agreement_name || "",
   agreement_slug: row.agreement_slug || "",
@@ -2573,6 +2590,8 @@ const listAppointments = async (url, response) => {
       ${consultationStatusSql('a')} AS consultation_status,
       s.name AS service_name,
       p.name AS professional_name,
+      doctor.name AS referring_doctor_name,
+      referral.status AS referral_status,
       COALESCE(NULLIF(a.patient_identifier, ''), pi.identificador) AS identificador,
       pi.email AS intake_email,
       pi.telefono AS intake_phone,
@@ -2607,6 +2626,8 @@ const listAppointments = async (url, response) => {
     FROM appointments a
     INNER JOIN services s ON s.id = a.service_id
     INNER JOIN professionals p ON p.id = a.professional_id
+    LEFT JOIN medical_order_referrals referral ON referral.id = a.medical_order_referral_id
+    LEFT JOIN referring_doctors doctor ON doctor.id = referral.referring_doctor_id
     LEFT JOIN patient_intakes pi ON pi.id = a.patient_intake_id
     LEFT JOIN agreements ag ON ag.id = COALESCE(a.agreement_id, pi.agreement_id)
     ORDER BY a.appointment_date DESC, a.start_time DESC
@@ -3221,6 +3242,8 @@ export const handleAdminApi = async (request, response, url) => {
     const { user, session } = await requireCurrentUser(request);
     requireCsrfForMutation(request, session);
     requireAdminApiPermission(user, request.method, pathname);
+
+    if (await handleReferringDoctorsApi(request, response, url, user)) return true;
 
     if (pathname === "/api/admin/auth/me" && request.method === "GET") {
       await handleMe(request, response);
@@ -3853,6 +3876,14 @@ export const handleAdminApi = async (request, response, url) => {
       error.message === "EMAIL_CONFIGURATION_MISSING"
     ) {
       sendJson(response, 502, { error: "No se pudo enviar el mail de test." });
+      return true;
+    }
+    if (error.message === 'SERVICE_REFERRAL_KIND_INVALID') {
+      sendJson(response, 422, { error: 'Seleccioná Consulta o Tratamiento.' });
+      return true;
+    }
+    if (pathname.startsWith('/api/admin/medical-order-referrals/') && error.statusCode === 422) {
+      sendJson(response, 422, { error: error.message });
       return true;
     }
     sendJson(response, error.statusCode || 500, {

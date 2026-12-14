@@ -19,6 +19,7 @@ import {
   isProduction,
 } from "./src/config.mjs";
 import { initDb } from "./src/db.mjs";
+import { processPendingMedicalOrderReferrals } from './src/referring-doctors.mjs';
 import { handleFormSubmission } from "./src/forms.mjs";
 import { handleHealth } from "./src/health.mjs";
 import { cleanupExpiredGoogleCalendarHolds } from "./src/google-calendar.mjs";
@@ -54,6 +55,13 @@ const runCalendarMaintenance = () =>
 runCalendarMaintenance();
 const calendarCleanupTimer = setInterval(runCalendarMaintenance, 5 * 60 * 1000);
 calendarCleanupTimer.unref();
+
+const runMedicalOrderRecognition = () => processPendingMedicalOrderReferrals().catch(() => {
+  console.error('Medical order recognition maintenance failed');
+});
+runMedicalOrderRecognition();
+const medicalOrderTimer = setInterval(runMedicalOrderRecognition, 30_000);
+medicalOrderTimer.unref();
 
 const isAgreementHostPath = (pathname) =>
   pathname === "/bot" ||

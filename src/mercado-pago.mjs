@@ -1,6 +1,7 @@
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { config } from "./config.mjs";
-import { one, query, recordAudit } from "./db.mjs";
+import { one, query, recordAudit, tx } from "./db.mjs";
+import { reactivatePatientForConfirmedAppointment } from './patient-reactivation.mjs';
 import { hashToken } from "./security.mjs";
 import {
   decryptSecret,
@@ -477,72 +478,80 @@ export const updateAppointmentFromMercadoPagoPayment = async (payment) => {
     throw error;
   }
 
-  const storedAppointment = await one(
-    `
-      SELECT id, amount, payment_preference_id, payment_external_reference
-      FROM appointments
-      WHERE id = $1
-    `,
-    [appointmentId],
-  );
-  if (!storedAppointment) {
-    const error = new Error("APPOINTMENT_NOT_FOUND");
-    error.statusCode = 404;
-    throw error;
-  }
-  validateMercadoPagoPaymentForAppointment(payment, storedAppointment);
+  let appointment = await tx(async (client) => {
+    const storedResult = await client.query(
+      `
+        SELECT id, amount, status, payment_preference_id, payment_external_reference
+        FROM appointments
+        WHERE id = $1
+        FOR UPDATE
+      `,
+      [appointmentId],
+    );
+    const storedAppointment = storedResult.rows[0];
+    if (!storedAppointment) {
+      const error = new Error("APPOINTMENT_NOT_FOUND");
+      error.statusCode = 404;
+      throw error;
+    }
+    validateMercadoPagoPaymentForAppointment(payment, storedAppointment);
 
+    const paymentStatus = String(payment.status || "unknown");
+    const result = await client.query(
+      `
+        UPDATE appointments
+        SET payment_id = COALESCE(NULLIF($1, ''), payment_id),
+            payment_status = $2,
+            payment_reference = COALESCE(NULLIF($1, ''), payment_reference),
+            payment_external_reference = COALESCE(NULLIF($3, ''), payment_external_reference),
+            payment_detail = $4::jsonb,
+            status = CASE
+              WHEN status = 'cancelled' THEN 'cancelled'
+              WHEN payment_status = 'expired' AND $2 = 'approved' THEN 'cancelled'
+              ELSE $5
+            END,
+            cancelled_at = CASE
+              WHEN payment_status = 'expired' AND $2 = 'approved'
+                THEN COALESCE(cancelled_at, NOW())
+              ELSE cancelled_at
+            END,
+            cancellation_reason = CASE
+              WHEN payment_status = 'expired' AND $2 = 'approved'
+                THEN COALESCE(cancellation_reason, 'El pago se acreditó después de vencer la reserva.')
+              ELSE cancellation_reason
+            END,
+            refund_status = CASE
+              WHEN (status = 'cancelled' OR payment_status = 'expired')
+                AND $2 = 'approved'
+                AND refund_status <> 'approved'
+                THEN 'pending'
+              ELSE refund_status
+            END,
+            updated_at = NOW()
+        WHERE id = $6
+        RETURNING *
+      `,
+      [
+        paymentId,
+        paymentStatus,
+        reference,
+        JSON.stringify(summarizePayment(payment)),
+        appointmentStatusFromPayment(paymentStatus),
+        appointmentId,
+      ],
+    );
+
+    if (!result.rows[0]) {
+      const error = new Error("APPOINTMENT_NOT_FOUND");
+      error.statusCode = 404;
+      throw error;
+    }
+    // A duplicate approval for an old booking must not undo a later admin deletion.
+    return storedAppointment.status !== 'confirmed' && result.rows[0].status === 'confirmed'
+      ? reactivatePatientForConfirmedAppointment(client, result.rows[0])
+      : result.rows[0];
+  });
   const paymentStatus = String(payment.status || "unknown");
-  const result = await query(
-    `
-      UPDATE appointments
-      SET payment_id = COALESCE(NULLIF($1, ''), payment_id),
-          payment_status = $2,
-          payment_reference = COALESCE(NULLIF($1, ''), payment_reference),
-          payment_external_reference = COALESCE(NULLIF($3, ''), payment_external_reference),
-          payment_detail = $4::jsonb,
-          status = CASE
-            WHEN status = 'cancelled' THEN 'cancelled'
-            WHEN payment_status = 'expired' AND $2 = 'approved' THEN 'cancelled'
-            ELSE $5
-          END,
-          cancelled_at = CASE
-            WHEN payment_status = 'expired' AND $2 = 'approved'
-              THEN COALESCE(cancelled_at, NOW())
-            ELSE cancelled_at
-          END,
-          cancellation_reason = CASE
-            WHEN payment_status = 'expired' AND $2 = 'approved'
-              THEN COALESCE(cancellation_reason, 'El pago se acreditó después de vencer la reserva.')
-            ELSE cancellation_reason
-          END,
-          refund_status = CASE
-            WHEN (status = 'cancelled' OR payment_status = 'expired')
-              AND $2 = 'approved'
-              AND refund_status <> 'approved'
-              THEN 'pending'
-            ELSE refund_status
-          END,
-          updated_at = NOW()
-      WHERE id = $6
-      RETURNING *
-    `,
-    [
-      paymentId,
-      paymentStatus,
-      reference,
-      JSON.stringify(summarizePayment(payment)),
-      appointmentStatusFromPayment(paymentStatus),
-      appointmentId,
-    ],
-  );
-
-  if (!result.rows[0]) {
-    const error = new Error("APPOINTMENT_NOT_FOUND");
-    error.statusCode = 404;
-    throw error;
-  }
-  let appointment = result.rows[0];
   if (
     appointment.status === "cancelled" &&
     paymentStatus === "approved" &&

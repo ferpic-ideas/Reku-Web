@@ -2141,3 +2141,18 @@ code {
     flex-direction: column;
   }
 }
+.referral-metric {
+  border: 0;
+  background: transparent;
+  color: var(--teal, #168b88);
+  padding: 6px 2px;
+  font: inherit;
+  font-weight: 700;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+
+.referral-review-heading { margin-top: 32px; }
+
+#referral-review-form fieldset { display: grid; gap: 16px; border: 0; padding: 0; margin: 16px 0; }

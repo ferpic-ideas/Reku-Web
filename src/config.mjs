@@ -105,14 +105,14 @@ export const config = {
   emailFromEmail:
     process.env.EMAIL_FROM ||
     process.env.SES_FROM_EMAIL ||
-    "Reku <hola@reku.io>",
-  sesFromEmail: process.env.SES_FROM_EMAIL || "Reku <hola@reku.io>",
+    "Reku <info@reku.io>",
+  sesFromEmail: process.env.SES_FROM_EMAIL || "Reku <info@reku.io>",
   resendApiKey: process.env.RESEND_API_KEY || "",
   resendFromEmail:
     process.env.RESEND_FROM_EMAIL ||
     process.env.EMAIL_FROM ||
     process.env.SES_FROM_EMAIL ||
-    "Reku <hola@reku.io>",
+    "Reku <info@reku.io>",
   resendReplyToEmail:
     process.env.RESEND_REPLY_TO_EMAIL ||
     process.env.EMAIL_REPLY_TO ||

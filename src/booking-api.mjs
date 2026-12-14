@@ -1,5 +1,6 @@
 import { one, query, recordAudit, tx } from "./db.mjs";
 import { minimumBookingNoticeHours, requiresAgreementEmailVerification } from './agreement-policy.mjs';
+import { reactivatePatientForConfirmedAppointment } from './patient-reactivation.mjs';
 import { consultationStatusSql, readAppointmentConsultationStatus } from './consultation-status.mjs';
 import {
   getClientIp,
@@ -1244,6 +1245,7 @@ const createAppointment = async (payload, response, url, link) => {
           requiresPayment ? "pending_payment" : "confirmed",
         ],
       );
+      result.rows[0] = await reactivatePatientForConfirmedAppointment(client, result.rows[0]);
       await client.query("UPDATE booking_access_links SET used_at = NOW() WHERE id = $1", [
         link.id,
       ]);

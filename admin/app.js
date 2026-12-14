@@ -9,6 +9,8 @@
     return `${publicBaseUrl}/turnos/?form=${encodeURIComponent(agreement.slug || '')}`;
   };
   let csrfToken = '';
+  let moduleLoad = null;
+  let moduleLoadError = '';
   let dismissCoverageTooltip = () => {};
   const state = {
     user: null,
@@ -28,6 +30,10 @@
     users: [],
     services: [],
     professionals: [],
+    professionalTab: 'kinesiologists',
+    referringDoctors: [],
+    referralReviews: [],
+    referralOcr: null,
     appointments: [],
     agreementApiCredentials: [],
     settlement: null,
@@ -35,8 +41,6 @@
     settlementMonth: new Date().toISOString().slice(0, 7),
     settlementLoading: false,
     scheduleBlocks: [],
-    scheduleCoverage: null,
-    scheduleCoverageError: '',
     scheduleWeek: '',
     scheduleAgreementFilter: '',
     auditEvents: [],
@@ -134,7 +138,7 @@
     nomina: ['agreements', 'nomina'],
     services: ['services'],
     professionals: ['agreements', 'services', 'professionals'],
-    schedules: ['schedule_coverage'],
+    schedules: ['professionals', 'schedule_blocks', 'agreements'],
     blocks: ['professionals', 'schedule_blocks'],
     'booking-test': ['agreements'],
     appointments: ['appointments', 'professionals'],
@@ -144,19 +148,6 @@
     users: ['users'],
     config: [],
     audit: [],
-  });
-
-  const modulePrimaryData = Object.freeze({
-    dashboard: 'dashboard',
-    agreements: 'agreements',
-    nomina: 'nomina',
-    services: 'services',
-    professionals: 'professionals',
-    blocks: 'schedule_blocks',
-    appointments: 'appointments',
-    'patient-intakes': 'patients',
-    contacts: 'contacts',
-    users: 'users',
   });
 
   const referenceDataKeys = new Set(['agreements', 'services', 'professionals']);
@@ -348,11 +339,8 @@
       window.history[method]({ module: nextModule }, '', nextLocation);
     }
 
-    if (state.user) {
-      await loadActiveModuleData(nextModule, { useCache: true });
-    }
-
-    render();
+    if (state.user) await showActiveModule({ useCache: true });
+    else render();
   };
 
   const navIcon = (name) => `
@@ -422,20 +410,12 @@
     </button>
   `;
 
-  const formatDate = (value) => {
-    if (!value) return '';
-    return new Intl.DateTimeFormat('es-AR', {
-      dateStyle: 'short',
-      timeStyle: 'short',
-    }).format(new Date(value));
-  };
-
-  const formatMoney = (value) =>
-    new Intl.NumberFormat('es-AR', {
-      style: 'currency',
-      currency: 'ARS',
-      maximumFractionDigits: 0,
-    }).format(Number(value || 0));
+  const dateTimeFormat = new Intl.DateTimeFormat('es-AR', { dateStyle: 'short', timeStyle: 'short' });
+  const moneyFormat = new Intl.NumberFormat('es-AR', {
+    style: 'currency', currency: 'ARS', maximumFractionDigits: 0,
+  });
+  const formatDate = value => value ? dateTimeFormat.format(new Date(value)) : '';
+  const formatMoney = value => moneyFormat.format(Number(value || 0));
 
   const paymentStatusLabel = (value) =>
     ({
@@ -536,7 +516,7 @@
   async function api(path, options = {}) {
     const method = options.method || 'GET';
     const headers = { ...(options.headers || {}) };
-    const request = { method, headers, credentials: 'same-origin', cache: 'no-store' };
+    const request = { method, headers, signal: options.signal, credentials: 'same-origin', cache: 'no-store' };
 
     if (csrfToken && !['GET', 'HEAD'].includes(method)) {
       headers['X-CSRF-Token'] = csrfToken;
@@ -552,7 +532,9 @@
     const response = await fetch(path, request);
     const payload = await response.json().catch(() => ({}));
 
+    options.signal?.throwIfAborted();
     if (response.status === 401) {
+      moduleLoad?.abort();
       csrfToken = '';
       state.user = null;
       referenceDataLoadedAt.clear();
@@ -565,10 +547,11 @@
       throw error;
     }
 
+    if (!['GET', 'HEAD'].includes(method)) referenceDataLoadedAt.clear();
     return payload;
   }
 
-  async function apiAll(path, collectionKey) {
+  async function apiAll(path, collectionKey, options) {
     const url = new URL(path, window.location.origin);
     const records = [];
     let page = 1;
@@ -576,7 +559,7 @@
     while (hasMore) {
       url.searchParams.set('page', String(page));
       url.searchParams.set('page_size', '500');
-      const payload = await api(`${url.pathname}${url.search}`);
+      const payload = await api(`${url.pathname}${url.search}`, options);
       records.push(...(payload[collectionKey] || []));
       hasMore = payload.pagination?.has_more === true;
       page += 1;
@@ -596,143 +579,144 @@
         state.active = 'dashboard';
         window.history.replaceState({ module: 'dashboard' }, '', modulePath('dashboard'));
       }
-      await loadActiveModuleData(state.active);
     } catch {
       state.user = null;
-    } finally {
-      state.loading = false;
-      render();
     }
+    state.loading = false;
+    if (state.user) await showActiveModule();
+    else render();
   }
 
   const dataLoaders = {
-    dashboard: async () => {
-      const payload = can('dashboard.read') ? await api('/api/admin/dashboard') : {};
+    dashboard: async options => {
+      const payload = can('dashboard.read') ? await api('/api/admin/dashboard', options) : {};
       state.dashboard = payload.dashboard || null;
     },
-    appointment_preview: async () => {
+    appointment_preview: async options => {
       const payload = can('appointments.read')
-        ? await api('/api/admin/appointments?page=1&page_size=8')
+        ? await api('/api/admin/appointments?page=1&page_size=8', options)
         : { appointments: [] };
       state.appointments = payload.appointments || [];
     },
-    agreements: async () => {
+    agreements: async options => {
       const payload = can('agreements.read')
-        ? await api('/api/admin/agreements')
+        ? await api('/api/admin/agreements', options)
         : { agreements: [] };
       state.agreements = payload.agreements || [];
     },
-    patients: async () => {
+    patients: async options => {
       const payload = can('patient_intakes.read')
         ? await apiAll(
             `/api/admin/patients${state.patientAgreementFilter ? `?agreement_id=${state.patientAgreementFilter}` : ''}`,
-            'patients',
+            'patients', options,
           )
         : { patients: [] };
       state.patients = payload.patients || [];
     },
-    contacts: async () => {
+    contacts: async options => {
       const payload = can('contacts.read')
-        ? await apiAll('/api/admin/contacts', 'contacts')
+        ? await apiAll('/api/admin/contacts', 'contacts', options)
         : { contacts: [] };
       state.contacts = payload.contacts || [];
     },
-    professional_applications: async () => {
+    professional_applications: async options => {
       const payload = can('contacts.read')
-        ? await apiAll('/api/admin/professional-applications', 'professional_applications')
+        ? await apiAll('/api/admin/professional-applications', 'professional_applications', options)
         : { professional_applications: [] };
       state.professionalApplications = payload.professional_applications || [];
     },
-    congress_registrations: async () => {
+    congress_registrations: async options => {
       const payload = can('contacts.read')
-        ? await apiAll('/api/admin/congress-registrations', 'congress_registrations')
+        ? await apiAll('/api/admin/congress-registrations', 'congress_registrations', options)
         : { congress_registrations: [] };
       state.congressRegistrations = payload.congress_registrations || [];
     },
-    nomina: async () => {
+    nomina: async options => {
       const payload = can('nomina.read')
         ? await apiAll(
             `/api/admin/nomina${state.nominaAgreementFilter ? `?agreement_id=${state.nominaAgreementFilter}` : ''}`,
-            'nomina_entries',
+            'nomina_entries', options,
           )
         : { nomina_entries: [] };
       state.nominaEntries = payload.nomina_entries || [];
     },
-    services: async () => {
+    services: async options => {
       const payload = can('services.read')
-        ? await api('/api/admin/services')
+        ? await api('/api/admin/services', options)
         : { services: [] };
       state.services = payload.services || [];
     },
-    professionals: async () => {
+    professionals: async options => {
       const payload = can('professionals.read')
-        ? await api('/api/admin/professionals')
+        ? await api('/api/admin/professionals', options)
         : { professionals: [] };
       state.professionals = payload.professionals || [];
     },
-    appointments: async () => {
+    appointments: async options => {
       const payload = can('appointments.read')
-        ? await apiAll('/api/admin/appointments', 'appointments')
+        ? await apiAll('/api/admin/appointments', 'appointments', options)
         : { appointments: [] };
       state.appointments = payload.appointments || [];
     },
-    schedule_blocks: async () => {
+    schedule_blocks: async options => {
       const payload = can('schedule_blocks.read')
-        ? await apiAll('/api/admin/schedule-blocks', 'schedule_blocks')
+        ? await apiAll('/api/admin/schedule-blocks', 'schedule_blocks', options)
         : { schedule_blocks: [] };
       state.scheduleBlocks = payload.schedule_blocks || [];
     },
-    schedule_coverage: async () => {
-      state.scheduleCoverage = null;
-      state.scheduleCoverageError = '';
-      try {
-        const [professionals, blocks, agreements] = await Promise.all([
-          api('/api/admin/professionals'),
-          apiAll('/api/admin/schedule-blocks', 'schedule_blocks'),
-          can('agreements.read') ? api('/api/admin/agreements') : { agreements: [] },
-        ]);
-        state.scheduleCoverage = {
-          professionals: professionals.professionals || [],
-          blocks: blocks.schedule_blocks || [],
-          agreements: agreements.agreements || [],
-        };
-      } catch (error) {
-        state.scheduleCoverageError = error.message;
-      }
-    },
-    users: async () => {
+    users: async options => {
       const payload = can('users.read')
-        ? await api('/api/admin/users')
+        ? await api('/api/admin/users', options)
         : { users: [] };
       state.users = payload.users || [];
     },
   };
 
-  async function loadData(moduleId = state.active, { useCache = false } = {}) {
+  async function loadData(moduleId = state.active, { useCache = false, signal } = {}) {
     const requirements = moduleDataRequirements[moduleId] || [];
-    const primaryData = modulePrimaryData[moduleId] || '';
-    await Promise.all(
-      requirements.map(async (dataKey) => {
-        const loadedAt = referenceDataLoadedAt.get(dataKey) || 0;
-        const canReuse =
-          useCache &&
-          dataKey !== primaryData &&
-          referenceDataKeys.has(dataKey) &&
-          Date.now() - loadedAt < referenceDataCacheMs;
-        if (canReuse) return;
-        await dataLoaders[dataKey]();
-        if (referenceDataKeys.has(dataKey)) {
-          referenceDataLoadedAt.set(dataKey, Date.now());
-        }
-      }),
-    );
+    await Promise.all(requirements.map(async dataKey => {
+      const isReference = referenceDataKeys.has(dataKey);
+      const loadedAt = referenceDataLoadedAt.get(dataKey);
+      if (useCache && isReference && loadedAt && Date.now() - loadedAt < referenceDataCacheMs) return;
+      await dataLoaders[dataKey]({ signal });
+      if (isReference) referenceDataLoadedAt.set(dataKey, Date.now());
+    }));
   }
 
   async function loadActiveModuleData(moduleId = state.active, options = {}) {
     await loadData(moduleId, options);
-    if (moduleId === 'config') await loadMercadoPagoSettings();
-    if (moduleId === 'audit') await loadAuditEvents();
-    if (moduleId === 'settlements') await loadSettlementPreview();
+    options.signal?.throwIfAborted();
+    if (moduleId === 'professionals' && state.professionalTab === 'doctors') await loadReferringDoctors(options);
+    if (moduleId === 'config') await loadMercadoPagoSettings(options);
+    if (moduleId === 'audit') await loadAuditEvents(options);
+    if (moduleId === 'settlements') await loadSettlementPreview(options);
+  }
+
+  async function showActiveModule({ useCache = false, refresh = false } = {}) {
+    moduleLoad?.abort();
+    const controller = new AbortController();
+    moduleLoad = controller;
+    moduleLoadError = '';
+    clearStatus();
+    render();
+    try {
+      await loadActiveModuleData(state.active, { useCache, signal: controller.signal });
+      if (refresh && !controller.signal.aborted && state.active !== 'schedules') {
+        state.status = 'Datos actualizados.';
+        state.statusType = 'ok';
+      }
+    } catch (error) {
+      if (!controller.signal.aborted) {
+        const label = state.active === 'schedules' ? 'la cobertura' : activeModuleLabel();
+        moduleLoadError = `No se pudo cargar ${label}: ${error.message}`;
+      }
+    } finally {
+      controller.abort();
+      if (moduleLoad === controller) {
+        moduleLoad = null;
+        render();
+      }
+    }
   }
 
   function render() {
@@ -768,6 +752,7 @@
                 <a
                   href="${modulePath(module.id)}"
                   class="nav-button${state.active === module.id ? ' active' : ''}"
+                  ${state.active === module.id ? 'aria-current="page"' : ''}
                   data-module="${module.id}"
                 >
                   ${navIcon(module.icon)}
@@ -916,6 +901,9 @@
   }
 
   function renderActiveModule() {
+    if (moduleLoad) return `<section class="panel" aria-busy="true"><span role="status">Cargando ${escapeHtml(activeModuleLabel())}…</span></section>`;
+    if (moduleLoadError) return `<section class="panel"><p role="alert">${escapeHtml(moduleLoadError)}</p>
+      <button type="button" class="secondary-button" data-action="refresh">Reintentar</button></section>`;
     if (state.active === 'dashboard') return renderDashboard();
     if (state.active === 'agreements') return renderAgreements();
     if (state.active === 'patient-intakes') return renderPatients();
@@ -1037,6 +1025,8 @@
 
   function renderDialog() {
     if (!state.dialog) return '';
+    if (state.dialog.type === 'doctor-referrals') return renderDoctorReferralsDialog();
+    if (state.dialog.type === 'referral-review') return renderReferralReviewDialog();
 
     if (state.dialog.type === 'agreement-api-revoke-confirm') {
       return `
@@ -1214,6 +1204,7 @@
               ${detailRow('Hora', `${appointment.start_time} - ${appointment.end_time}`)}
               ${detailRow('Servicio', appointment.service_name)}
               ${detailRow('Profesional', appointment.professional_name)}
+              ${detailRow('Médico derivante', referringDoctorLabel(appointment))}
               ${detailRow('Paciente', appointment.patient_name || 'Paciente')}
               ${detailCopyRow('Teléfono', appointment.patient_phone)}
               ${detailCopyRow('Mail', appointment.patient_email)}
@@ -1242,6 +1233,7 @@
               ${detailRow('Alta paciente', appointment.patient_intake_id ? `#${appointment.patient_intake_id}` : 'Sin alta asociada')}
             </div>
             ${renderAppointmentDocuments(appointment.documents)}
+            ${appointment.medical_order_referral_id && can('appointments.write') ? `<button type="button" class="secondary-button" data-action="review-referral" data-id="${appointment.medical_order_referral_id}">Revisar médico derivante</button>` : ''}
             ${
               canManageAppointment(appointment)
                 ? `<div class="modal-actions appointment-detail-actions">
@@ -1609,6 +1601,14 @@
         <label class="span-two">
           Nombre
           <input name="name" value="${escapeHtml(item.name)}" required />
+        </label>
+        <label class="span-two">
+          Tipo de servicio
+          <select name="referral_kind">
+            <option value="consultation" ${item.referral_kind !== 'treatment' ? 'selected' : ''}>Consulta</option>
+            <option value="treatment" ${item.referral_kind === 'treatment' ? 'selected' : ''}>Tratamiento</option>
+          </select>
+          <span class="field-help">Se conserva en cada nueva reserva para las estadísticas de derivaciones.</span>
         </label>
         <label>
           Duración en minutos
@@ -2015,26 +2015,22 @@
   }
 
   function renderScheduleCoverage() {
-    if (!state.scheduleCoverage) {
-      return `<section class="panel"><p role="alert">${escapeHtml(state.scheduleCoverageError
-        ? `No se pudo cargar la cobertura: ${state.scheduleCoverageError}`
-        : 'Cargando cobertura…')}</p><button class="secondary-button" data-action="refresh">Reintentar</button></section>`;
-    }
     if (!state.scheduleWeek) state.scheduleWeek = coverageMonday(coverageToday());
     const agreements = [...new Map([
-      ...state.scheduleCoverage.professionals.flatMap((professional) => professional.agreements || []),
-      ...state.scheduleCoverage.agreements,
+      ...state.professionals.flatMap((professional) => professional.agreements || []),
+      ...state.agreements,
     ].map((agreement) => [String(agreement.id), agreement])).values()]
       .sort((a, b) => a.name.localeCompare(b.name, 'es'));
     if (!agreements.some((agreement) => String(agreement.id) === state.scheduleAgreementFilter)) {
       state.scheduleAgreementFilter = '';
     }
     const { days, rows, professionalHours, hasSchedules } = buildScheduleCoverage(
-      state.scheduleCoverage, state.scheduleWeek, state.scheduleAgreementFilter,
+      { professionals: state.professionals, blocks: state.scheduleBlocks }, state.scheduleWeek, state.scheduleAgreementFilter,
     );
-    const dateLabel = (date) => new Intl.DateTimeFormat('es-AR', {
+    const dayFormat = new Intl.DateTimeFormat('es-AR', {
       day: '2-digit', month: '2-digit', timeZone: 'UTC',
-    }).format(new Date(`${date}T12:00:00Z`));
+    });
+    const dateLabel = date => dayFormat.format(new Date(`${date}T12:00:00Z`));
     const covered = rows.reduce((total, row) => total + row.cells.filter((cell) => cell.length).length, 0);
     return `
       <section class="panel coverage-panel" aria-label="Cobertura semanal de profesionales">
@@ -2158,8 +2154,19 @@
   }
 
   function renderProfessionals() {
+    const doctorsActive = state.professionalTab === 'doctors';
+    return `<section class="panel">
+      <div class="record-tabs" role="tablist" aria-label="Tipo de profesional">
+        <button type="button" role="tab" class="record-tab${doctorsActive ? '' : ' active'}" aria-selected="${!doctorsActive}" data-action="set-professional-tab" data-tab="kinesiologists">Kinesiólogos</button>
+        <button type="button" role="tab" class="record-tab${doctorsActive ? ' active' : ''}" aria-selected="${doctorsActive}" data-action="set-professional-tab" data-tab="doctors">Médicos</button>
+      </div>
+      ${doctorsActive ? renderReferringDoctors() : renderKinesiologists()}
+    </section>`;
+  }
+
+  function renderKinesiologists() {
     return `
-      <section class="panel">
+      <div>
         <div class="panel-header panel-header-actions-only">
           ${can('professionals.write') ? '<button type="button" class="primary-button" data-action="new-professional">Nuevo</button>' : ''}
         </div>
@@ -2186,8 +2193,144 @@
             </tbody>
           </table>
         </div>
-      </section>
+      </div>
     `;
+  }
+
+  async function loadReferringDoctors(options) {
+    const doctors = [];
+    let page = 1;
+    let payload;
+    do {
+      payload = await api(`/api/admin/referring-doctors?page=${page++}&page_size=500`, options);
+      doctors.push(...(payload.doctors || []));
+      if (page > 1000) throw new Error('El listado supera el máximo seguro de páginas.');
+    } while (payload.pagination?.has_more);
+    state.referringDoctors = doctors;
+    state.referralOcr = payload.ocr;
+    state.referralReviews = can('appointments.read')
+      ? (await apiAll('/api/admin/medical-order-referrals', 'referrals', options)).referrals : [];
+  }
+
+  function renderReferringDoctors() {
+    const metric = (doctor, kind, value) => can('appointments.read')
+      ? `<button type="button" class="referral-metric" data-action="doctor-referrals" data-id="${doctor.id}" data-kind="${kind}" aria-label="Ver ${kind === 'revenue' ? 'recaudación' : kind === 'consultation' ? 'consultas' : 'tratamientos'} de ${escapeHtml(doctor.name)}">${escapeHtml(value)}</button>`
+      : escapeHtml(value);
+    return `
+      <p class="field-help">Consultas y tratamientos: reservas confirmadas. Recaudado: pagos cobrados menos devoluciones aprobadas; excluye pagos simulados.</p>
+      ${state.referralOcr?.enabled === false ? '<p class="status-box">La lectura automática de recetas está desactivada o falta configurar su acceso. Podés asignar el médico desde el detalle del turno.</p>' : ''}
+      ${state.referralOcr?.pending ? `<p class="muted">${state.referralOcr.pending} recetas pendientes de lectura. Actualizá el listado para ver los resultados.</p>` : ''}
+      <div class="table-wrap"><table>
+        <thead><tr><th>Médico</th><th>Consultas</th><th>Tratamientos</th><th>Total recaudado</th></tr></thead>
+        <tbody>${state.referringDoctors.length ? state.referringDoctors.map(doctor => `<tr>
+          <td><strong>${escapeHtml(doctor.name)}</strong></td>
+          <td>${metric(doctor, 'consultation', doctor.consultations)}</td>
+          <td>${metric(doctor, 'treatment', doctor.treatments)}</td>
+          <td>${metric(doctor, 'revenue', formatMoney(doctor.collected_amount))}</td>
+        </tr>`).join('') : '<tr><td colspan="4">Todavía no hay médicos identificados en las recetas.</td></tr>'}</tbody>
+      </table></div>
+      ${state.referralReviews.length ? `<h2 class="referral-review-heading">Recetas por revisar</h2>
+        <p class="field-help">Confirmá el médico cuando el nombre no pudo leerse con certeza.</p>
+        <div class="table-wrap"><table><thead><tr><th>Fecha</th><th>Paciente</th><th>Nombre leído</th><th></th></tr></thead>
+          <tbody>${state.referralReviews.map(item => `<tr><td>${escapeHtml(item.appointment_date)}</td>
+            <td>${escapeHtml(item.patient_name)}</td><td>${escapeHtml(item.observed_name || 'Sin identificar')}</td>
+            <td><button type="button" class="secondary-button" data-action="review-referral" data-id="${item.id}">${can('appointments.write') ? 'Revisar' : 'Ver'}</button></td></tr>`).join('')}
+          </tbody></table></div>` : ''}`;
+  }
+
+  function referringDoctorLabel(appointment) {
+    if (appointment.referring_doctor_name) return appointment.referring_doctor_name;
+    if (!appointment.medical_order_referral_id) return 'Sin receta';
+    if (['pending', 'processing'].includes(appointment.referral_status)) return 'Leyendo receta';
+    if (appointment.referral_status === 'manual') return 'No identificado';
+    return 'Por revisar';
+  }
+
+  async function loadDoctorReferralsPage(dialog, page) {
+    dialog.loading = true;
+    dialog.error = '';
+    render();
+    try {
+      const payload = await api(`/api/admin/referring-doctors/${dialog.doctorId}/referrals?kind=${dialog.kind}&page=${page}&page_size=50`);
+      if (state.dialog !== dialog) return;
+      Object.assign(dialog, { rows: payload.referrals, doctor: payload.doctor, pagination: payload.pagination });
+    } catch (error) { if (state.dialog === dialog) dialog.error = error.message; }
+    finally { if (state.dialog === dialog) { dialog.loading = false; render(); } }
+  }
+
+  function renderDoctorReferralsDialog() {
+    const dialog = state.dialog;
+    const label = { consultation: 'Consultas', treatment: 'Tratamientos', revenue: 'Recaudación' }[dialog.kind];
+    return `<div class="modal-backdrop"><div class="modal-panel modal-panel-wide" role="dialog" aria-modal="true" aria-labelledby="doctor-referrals-title">
+      <div class="modal-header"><h2 id="doctor-referrals-title">${label} · ${escapeHtml(dialog.doctor?.name || 'Médico')}</h2>
+        <button type="button" class="icon-button" data-action="close-dialog" aria-label="Cerrar">×</button></div>
+      ${dialog.error ? `<p class="status-box error" role="alert">${escapeHtml(dialog.error)}</p>` : ''}
+      ${dialog.loading ? '<p role="status">Cargando derivaciones…</p>' : `<div class="table-wrap"><table>
+        <thead><tr><th>Fecha</th><th>Nombre</th><th>Servicio</th><th>Acuerdo</th><th>Monto</th></tr></thead>
+        <tbody>${dialog.rows?.length ? dialog.rows.map(row => `<tr>
+          <td>${escapeHtml(row.appointment_date)}</td><td>${escapeHtml(row.patient_name)}</td>
+          <td>${escapeHtml(row.service_name)}${row.status === 'cancelled' ? ' · Cancelado' : ''}</td>
+          <td>${escapeHtml(row.agreement_name || 'Sin acuerdo')}</td><td>${escapeHtml(formatMoney(row.collected_amount))}</td>
+        </tr>`).join('') : '<tr><td colspan="5">No hay derivaciones en este detalle.</td></tr>'}</tbody>
+      </table></div>`}
+      <p class="field-help">Monto efectivamente cobrado, descontadas las devoluciones aprobadas. Un turno sin cobro figura con $0.</p>
+      <div class="modal-actions">
+        <button type="button" class="secondary-button" data-action="doctor-referrals-previous" ${dialog.loading || !(dialog.pagination?.page > 1) ? 'disabled' : ''}>Anterior</button>
+        <span>Página ${dialog.pagination?.page || 1}</span>
+        <button type="button" class="secondary-button" data-action="doctor-referrals-next" ${dialog.loading || !dialog.pagination?.has_more ? 'disabled' : ''}>Siguiente</button>
+        <button type="button" class="secondary-button" data-action="close-dialog">Cerrar</button>
+      </div>
+    </div></div>`;
+  }
+
+  function renderReferralReviewDialog() {
+    const dialog = state.dialog;
+    const item = dialog.referral;
+    return `<div class="modal-backdrop"><form class="modal-panel" id="referral-review-form" role="dialog" aria-modal="true" aria-labelledby="referral-review-title">
+      <div class="modal-header"><h2 id="referral-review-title">Médico derivante</h2>
+        <button type="button" class="icon-button" data-action="close-dialog" aria-label="Cerrar">×</button></div>
+      ${dialog.error ? `<p class="status-box error" role="alert">${escapeHtml(dialog.error)}</p>` : ''}
+      ${!item ? '<p role="status">Cargando receta…</p>' : `
+        ${item.document_url ? `<p><a href="${escapeHtml(item.document_url)}" target="_blank" rel="noopener">Abrir receta original</a></p>` : '<p class="muted">La receta no tiene un archivo disponible desde este turno.</p>'}
+        <p>Nombre leído: <strong>${escapeHtml(item.observed_name || 'No identificado')}</strong></p>
+        ${item.suggestions.length ? `<p class="field-help">Nombres similares: ${item.suggestions.map(doctor => escapeHtml(doctor.name)).join(', ')}.</p>` : ''}
+        <fieldset ${can('appointments.write') ? '' : 'disabled'}>
+          <label>Médico existente<select name="doctor_id"><option value="">Seleccionar o ingresar uno nuevo</option>
+            ${state.referringDoctors.map(doctor => `<option value="${doctor.id}" ${item.doctor_id === doctor.id ? 'selected' : ''}>${escapeHtml(doctor.name)}</option>`).join('')}
+          </select></label>
+          <label>Nombre y apellido de un médico nuevo<input name="name" maxlength="160" value="${escapeHtml(item.doctor_id ? '' : item.observed_name)}" placeholder="Nombre y apellido" ${item.doctor_id ? 'disabled' : ''} /></label>
+          <label class="check-row"><input type="checkbox" name="unidentified" />No se puede identificar al médico</label>
+        </fieldset>
+        <p class="field-help">${item.appointment_count === 1 ? 'La corrección se aplica al turno que usa esta receta.' : `La corrección se aplica a los ${item.appointment_count} turnos que usan esta misma receta.`}</p>
+        <div id="referral-review-error" class="status-box error" role="alert" hidden></div>
+        <div class="modal-actions"><button type="button" class="secondary-button" data-action="close-dialog">Cerrar</button>
+          ${can('appointments.write') ? '<button type="submit" class="primary-button">Guardar médico</button>' : ''}</div>`}
+    </form></div>`;
+  }
+
+  async function handleReferralReviewSubmit(event) {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const dialog = state.dialog;
+    if (!dialog?.referral || form.dataset.saving === 'true') return;
+    const fields = new FormData(form);
+    const button = form.querySelector('button[type="submit"]');
+    const feedback = form.querySelector('#referral-review-error');
+    form.dataset.saving = 'true';
+    button.disabled = true;
+    feedback.hidden = true;
+    try {
+      const unidentified = fields.get('unidentified') === 'on';
+      await api(`/api/admin/medical-order-referrals/${dialog.referral.id}`, { method: 'PUT', body: unidentified
+        ? { unidentified: true } : { doctor_id: fields.get('doctor_id') || null, name: fields.get('name') } });
+      if (state.dialog !== dialog) return;
+      state.dialog = null;
+      await loadActiveModuleData();
+      setStatus('Médico derivante guardado.', 'ok');
+    } catch (error) {
+      feedback.textContent = error.message;
+      feedback.hidden = false;
+    } finally { form.dataset.saving = 'false'; button.disabled = false; }
   }
 
   function renderProfessionalRow(professional) {
@@ -2464,6 +2607,7 @@
               <th>Servicio</th>
               <th>Profesional</th>
               <th>Paciente</th>
+              <th>Médico derivante</th>
               <th>Pago</th>
               <th>Monto</th>
               <th>Acciones</th>
@@ -2473,7 +2617,7 @@
             ${
               items.length
                 ? items.map(renderAppointmentRow).join('')
-                : '<tr><td colspan="8">No hay turnos registrados.</td></tr>'
+                : '<tr><td colspan="9">No hay turnos registrados.</td></tr>'
             }
           </tbody>
         </table>
@@ -2490,6 +2634,7 @@
         <td>${escapeHtml(item.service_name)}</td>
         <td>${escapeHtml(item.professional_name)}</td>
         <td>${escapeHtml(item.patient_name || item.patient_email || 'Paciente')}</td>
+        <td>${escapeHtml(referringDoctorLabel(item))}</td>
         <td>${escapeHtml(paymentStatusLabel(item.payment_status))}</td>
         <td>${escapeHtml(formatMoney(item.amount))}</td>
         <td>
@@ -3798,6 +3943,20 @@
     document.getElementById('nomina-csv-form')?.addEventListener('submit', handleNominaCsvSubmit);
     document.getElementById('service-form')?.addEventListener('submit', handleServiceSubmit);
     document.getElementById('professional-form')?.addEventListener('submit', handleProfessionalSubmit);
+    document.getElementById('referral-review-form')?.addEventListener('submit', handleReferralReviewSubmit);
+    const referralReviewForm = document.getElementById('referral-review-form');
+    if (referralReviewForm?.querySelector('select[name="doctor_id"]')) {
+      const selection = referralReviewForm.querySelector('select[name="doctor_id"]');
+      const nameInput = referralReviewForm.querySelector('input[name="name"]');
+      const unidentified = referralReviewForm.querySelector('input[name="unidentified"]');
+      const toggleDoctorInputs = () => {
+        selection.disabled = unidentified.checked;
+        nameInput.disabled = unidentified.checked || Boolean(selection.value);
+      };
+      selection.addEventListener('change', toggleDoctorInputs);
+      unidentified.addEventListener('change', toggleDoctorInputs);
+      toggleDoctorInputs();
+    }
     document.getElementById('professional-invite-form')?.addEventListener('submit', handleProfessionalInviteSubmit);
     document.getElementById('professional-notification-form')?.addEventListener('submit', handleProfessionalNotificationSubmit);
     document.getElementById('schedule-block-form')?.addEventListener('submit', handleScheduleBlockSubmit);
@@ -4131,11 +4290,7 @@
       }
       if (action === 'refresh') {
         state.userMenuOpen = false;
-        await loadActiveModuleData(state.active);
-        if (state.active === 'schedules') {
-          clearStatus();
-          render();
-        } else setStatus('Datos actualizados.', 'ok');
+        await showActiveModule({ refresh: true });
         return;
       }
       if (['coverage-previous', 'coverage-next', 'coverage-today'].includes(action)) {
@@ -4148,6 +4303,7 @@
       }
       if (action === 'logout') {
         await api('/api/admin/auth/logout', { method: 'POST' });
+        moduleLoad?.abort();
         csrfToken = '';
         state.user = null;
         referenceDataLoadedAt.clear();
@@ -4170,6 +4326,35 @@
       }
       if (action === 'open-audit') {
         await navigateToModule('audit');
+        return;
+      }
+      if (action === 'set-professional-tab') {
+        if (tab === 'doctors') await loadReferringDoctors();
+        state.professionalTab = tab === 'doctors' ? 'doctors' : 'kinesiologists';
+        render();
+        return;
+      }
+      if (action === 'doctor-referrals') {
+        state.dialog = { type: 'doctor-referrals', doctorId: id, kind: event.currentTarget.dataset.kind,
+          doctor: state.referringDoctors.find(doctor => doctor.id === id), rows: [] };
+        await loadDoctorReferralsPage(state.dialog, 1);
+        return;
+      }
+      if (action === 'doctor-referrals-next' || action === 'doctor-referrals-previous') {
+        if (state.dialog?.type === 'doctor-referrals' && !state.dialog.loading) {
+          await loadDoctorReferralsPage(state.dialog, state.dialog.pagination.page + (action.endsWith('next') ? 1 : -1));
+        }
+        return;
+      }
+      if (action === 'review-referral') {
+        const dialog = { type: 'referral-review' };
+        state.dialog = dialog;
+        render();
+        try {
+          const [payload] = await Promise.all([api(`/api/admin/medical-order-referrals/${id}`), loadReferringDoctors()]);
+          if (state.dialog === dialog) dialog.referral = payload.referral;
+        } catch (error) { if (state.dialog === dialog) dialog.error = error.message; }
+        if (state.dialog === dialog) render();
         return;
       }
       if (action === 'set-contact-tab') {
@@ -4506,19 +4691,19 @@
     }
   }
 
-  async function loadMercadoPagoSettings() {
+  async function loadMercadoPagoSettings(options) {
     if (!can('settings.read')) return;
-    const payload = await api('/api/admin/settings/mercado-pago');
+    const payload = await api('/api/admin/settings/mercado-pago', options);
     state.mercadoPagoSettings = payload.settings || {};
   }
 
-  async function loadAuditEvents() {
+  async function loadAuditEvents(options) {
     if (!can('audit.read')) return;
-    const payload = await apiAll('/api/admin/audit', 'audit_events');
+    const payload = await apiAll('/api/admin/audit', 'audit_events', options);
     state.auditEvents = payload.audit_events || [];
   }
 
-  async function loadSettlementPreview() {
+  async function loadSettlementPreview(options) {
     if (!can('settlements.read')) return;
     const eligibleAgreements = state.agreements.filter((agreement) => agreement.type === 'Pago');
     if (!eligibleAgreements.some((agreement) => String(agreement.id) === String(state.settlementAgreementId))) {
@@ -4534,7 +4719,7 @@
         agreement_id: state.settlementAgreementId,
         month: state.settlementMonth,
       });
-      const payload = await api(`/api/admin/settlements/preview?${params.toString()}`);
+      const payload = await api(`/api/admin/settlements/preview?${params.toString()}`, options);
       state.settlement = payload.settlement || null;
     } finally {
       state.settlementLoading = false;
@@ -4925,8 +5110,7 @@
       state.user = payload.user;
       referenceDataLoadedAt.clear();
       clearStatus();
-      await loadActiveModuleData(state.active);
-      render();
+      await showActiveModule();
     } catch (error) {
       setStatus(error.message, 'error');
     }
