@@ -2166,33 +2166,32 @@
 
   function renderKinesiologists() {
     return `
-      <div>
+      ${can('professionals.write') ? `
         <div class="panel-header panel-header-actions-only">
-          ${can('professionals.write') ? '<button type="button" class="primary-button" data-action="new-professional">Nuevo</button>' : ''}
-        </div>
-        <div class="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>Profesional</th>
-                <th>Mail</th>
-                <th>Accesos</th>
-                <th>Servicios</th>
-                <th>Acuerdos</th>
-                <th>Horarios</th>
-                <th>Estado</th>
-                <th>Acciones</th>
-              </tr>
-            </thead>
-            <tbody>
-              ${
-                state.professionals.length
-                  ? state.professionals.map(renderProfessionalRow).join('')
-                  : '<tr><td colspan="8">No hay profesionales cargados.</td></tr>'
-              }
-            </tbody>
-          </table>
-        </div>
+          <button type="button" class="primary-button" data-action="new-professional">Nuevo</button>
+        </div>` : ''}
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Profesional</th>
+              <th>Mail</th>
+              <th>Accesos</th>
+              <th>Servicios</th>
+              <th>Acuerdos</th>
+              <th>Horarios</th>
+              <th>Estado</th>
+              <th>Acciones</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${
+              state.professionals.length
+                ? state.professionals.map(renderProfessionalRow).join('')
+                : '<tr><td colspan="8">No hay profesionales cargados.</td></tr>'
+            }
+          </tbody>
+        </table>
       </div>
     `;
   }
